@@ -6,6 +6,7 @@
 
 namespace moneta::storage_detail {
 namespace {
+// O(B) for B rendered bytes; scalar fields have bounded width.
 template<class... Fields>
 std::string fields(const Fields&... values) {
     std::ostringstream out;
@@ -21,8 +22,10 @@ std::string fields(const Fields&... values) {
     return std::move(out).str();
 }
 
+// O(1) calendar conversion.
 auto day(Date date) { return std::chrono::sys_days{date}.time_since_epoch().count(); }
 
+// O(k) for k fixed-width IDs, amortized string growth.
 template<class Id>
 std::string ids(const std::vector<Id>& list) {
     auto result = std::to_string(list.size());
@@ -31,6 +34,20 @@ std::string ids(const std::vector<Id>& list) {
 }
 } // namespace
 
+// O(description bytes). Preserve v1 rows byte-for-byte for income and expenses:
+// SQLite uses these same bytes to verify old revisions and detect no-op edits.
+std::string encode_schedule(const Schedule& s) {
+    auto row = fields(int(s.kind), s.account.value, s.amount.minor_units(), std::quoted(s.description),
+        day(s.first), int(s.frequency), s.location.value_or(LocationId{}).value, int(s.next.has_value()));
+    if (s.next) row += " " + std::to_string(day(*s.next));
+    if (s.kind == EntryKind::transfer || s.kind == EntryKind::principal)
+        row += " " + std::to_string(s.terms.destination.value);
+    if (s.kind == EntryKind::transfer) row += " " + std::to_string(s.terms.received->minor_units());
+    if (s.kind == EntryKind::invest) row += " " + std::to_string(s.terms.annual_basis_points);
+    return row;
+}
+
+// O(R log(R+1) + B) for R records (including edges) and B payload bytes.
 // One stable key per domain record. Child order is stored per edge so adding
 // one receipt does not duplicate the parent's entire child vector in history.
 BookRecords encode_book(const Book& book) {
@@ -57,12 +74,8 @@ BookRecords encode_book(const Book& book) {
             e.location.value_or(LocationId{}).value, std::quoted(e.description));
     }
     index = 0;
-    for (const auto& s : book.schedules()) {
-        auto row = fields(int(s.kind), s.account.value, s.amount.minor_units(), std::quoted(s.description),
-            day(s.first), int(s.frequency), s.location.value_or(LocationId{}).value, int(s.next.has_value()));
-        if (s.next) row += " " + std::to_string(day(*s.next));
-        rows[{"", schedule, ++index}].data = std::move(row);
-    }
+    for (const auto& s : book.schedules())
+        rows[{"", schedule, ++index}].data = encode_schedule(s);
     for (const auto& [code, c] : currencies) {
         const auto& tree = book.expenses(c);
         const auto snapshot = tree.snapshot();
@@ -92,7 +105,8 @@ BookRecords encode_book(const Book& book) {
     return rows;
 }
 
-// Reuse the validated book reader for balance replay, ownership and tree sums.
+// O(R log(R+1) + B) plus validated book replay. No separate SQLite-only
+// implementation of schedule validation or receipt reconciliation.
 Book decode_book(const BookRecords& rows, LoadLimits limits) {
     using enum RecordKind;
     std::ostringstream out;
@@ -107,7 +121,7 @@ Book decode_book(const BookRecords& rows, LoadLimits limits) {
         out << name << ' ' << std::distance(begin, end) << '\n';
         for (auto i = begin; i != end; ++i) out << i->second.data << '\n';
     };
-    out << "MONETA_BOOK 1\n";
+    out << "MONETA_BOOK 2\n";
     section("ACCOUNTS", account);
     section("LOCATIONS", location);
     section("INVESTMENTS", investment);

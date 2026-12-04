@@ -1,6 +1,6 @@
 # Moneta
 
-Moneta is a C++20 accounting backend. Its expense tree organizes purchases, categories, and nested receipt items while preserving exact integer amounts. Its accounting book records cash movements, income, debt principal, fixed-interest investments, currency exchanges, and scheduled payments.
+Moneta is a local C++20 accounting book with a terminal interface and SQLite storage. Record income, purchases, subscriptions, transfers, debt principal, and fixed-interest investments once or on a schedule. Its expense tree organizes purchases, categories, and nested receipt items while preserving exact integer amounts.
 
 ```text
 Expenses                         198 INR
@@ -21,6 +21,20 @@ An unsplit purchase carries its amount. Splitting it replaces that amount with i
 - Validated snapshots, versioned stream/file persistence, leaf-based CSV export, and optional bounded undo/redo history.
 
 [Expense tree design](docs/expense-tree.md) explains the model and API. [Operations and complexity](docs/operations.md) records the actual costs and index invalidation rules. All-time total reads are O(1); combined queries and complete filtered views can still require linear work. Performance depends on data, hardware, compiler settings, and whether indexes/caches are warm.
+
+## Use the terminal interface
+
+After building, launch the `moneta_cli` target (executable: `moneta`):
+
+```sh
+./build/moneta household.sqlite
+```
+
+1. Type `new` to open a cash account. Use a payable for money you owe, or a receivable for money owed to you. Enter amounts in the currency's major units (e.g. `125.50` INR).
+2. Use `record` for a one-time payment or `schedule` for a repeating one. Both support income, spending, subscriptions, transfers, debt movements and investment contributions. For a monthly salary, choose `income`, enter the account, amount, description and first payday, then choose `monthly`.
+3. Use `accounts` for balances, `journal` for postings, `investments` for lots, and `schedules` for next due dates. Use `receipt` with a purchase or subscription's journal ID to inspect or split it without changing the balance. `cancel` stops future occurrences; `undo` and `redo` navigate committed actions. Type `:back` to abandon an unfinished form.
+
+A schedule posts through the local date when created. Opening the book catches up overdue payments, earliest first; `due` runs all schedules or one selected schedule through a chosen date. Each batch is limited to 1,000 postings; run `due` again for a larger backlog. These are entries in your local book, not bank instructions. Nothing runs while the program is closed.
 
 ## Accounting book
 

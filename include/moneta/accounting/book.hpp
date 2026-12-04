@@ -12,8 +12,13 @@ using InvestmentId = Identifier<struct InvestmentTag>;
 using ScheduleId = Identifier<struct ScheduleTag>;
 
 enum class AccountKind { cash, receivable, payable };
-enum class EntryKind { opening, income, expense, transfer, principal, invest, redeem };
+// Persisted values: append kinds rather than renumbering historical postings.
+enum class EntryKind { opening, income, expense, transfer, principal, invest, redeem, subscription };
 enum class Frequency { daily, weekly, monthly, yearly };
+
+constexpr bool creates_receipt(EntryKind kind) noexcept {
+    return kind == EntryKind::expense || kind == EntryKind::subscription;
+}
 
 struct Account {
     std::string name;
@@ -44,8 +49,14 @@ struct LedgerEntry {
     std::string description;
 };
 
+struct ScheduleTerms {
+    AccountId destination{};        // Transfer or debt principal: account receiving funds.
+    std::optional<Money> received;  // Transfer settlement; omit for same-currency transfers.
+    std::uint32_t annual_basis_points{}; // New investment lot's fixed annual rate.
+};
+
 struct Schedule {
-    EntryKind kind; // Income or expense.
+    EntryKind kind;
     AccountId account;
     Money amount;
     std::string description;
@@ -53,6 +64,7 @@ struct Schedule {
     Frequency frequency;
     std::optional<LocationId> location;
     std::optional<Date> next; // Empty after cancellation or calendar exhaustion.
+    ScheduleTerms terms{};
 };
 
 // Single-writer accounting aggregate. IDs start at one and follow insertion order.
@@ -84,15 +96,24 @@ public:
     LedgerEntryId spend(AccountId cash, Money amount, Date date, std::string description,
         std::optional<LocationId> location = {}, NodeId parent = NodeId{1},
         std::vector<TagId> tags = {});
+    // Same cost as spend. A manual subscription creates one splittable receipt.
+    LedgerEntryId subscription(AccountId cash, Money amount, Date date, std::string description,
+        std::optional<LocationId> location = {}, NodeId parent = NodeId{1},
+        std::vector<TagId> tags = {});
     // O(1). Actual settled amounts encode the executed FX rate including rounding.
-    LedgerEntryId transfer(AccountId from, AccountId to, Money paid, Money received, Date date);
+    LedgerEntryId transfer(AccountId from, AccountId to, Money paid, Money received, Date date,
+        std::string description = {});
     // O(1). Move principal between one cash and one obligation account in either direction.
-    LedgerEntryId principal(AccountId from, AccountId to, Money amount, Date date);
+    LedgerEntryId principal(AccountId from, AccountId to, Money amount, Date date,
+        std::string description = {});
     // O(name bytes) to fund, O(1) to value or redeem.
     InvestmentId invest(AccountId cash, Money amount, std::uint32_t annual_basis_points,
         Date date, std::string name);
     Money interest(InvestmentId id, Date as_of) const;
     LedgerEntryId redeem(InvestmentId id, Date date);
+
+    // O(log C) lookup + ExpenseTree::split; no whole-tree copy or new posting.
+    std::vector<NodeId> split_receipt(LedgerEntryId payment, NodeId item, std::vector<ExpenseSplit> parts);
 
     // Replace a currency's hierarchy after validating all journal-to-purchase links.
     // Supports recategorization, tags and splits with the posted cash facts intact.
@@ -110,15 +131,18 @@ public:
     Money income_total(AccountId cash, DateRange dates) const;
 
     // O(description bytes) to register, O(1) to cancel.
-    ScheduleId add_schedule(EntryKind kind, AccountId cash, Money amount, std::string description,
-        Date first, Frequency frequency, std::optional<LocationId> location = {});
+    ScheduleId add_schedule(EntryKind kind, AccountId source, Money amount, std::string description,
+        Date first, Frequency frequency, std::optional<LocationId> location = {}, ScheduleTerms terms = {});
     void cancel(ScheduleId id);
     // Posts up to limit occurrences for this schedule. Each successful occurrence
     // costs one normal posting and O(1) calendar work, and advances its cursor.
     // Repeat with the same cutoff to resume.
     std::size_t run_due(ScheduleId id, Date through, std::size_t limit = 1000);
+    // Across all schedules: earliest due date first, then lowest schedule ID.
+    // O(S + K log(D+1)) plus posting costs, S schedules, D due, K occurrences.
+    std::size_t run_due(Date through, std::size_t limit = 1000);
 
-    // New files use SQLite. Existing version-1 files keep their text format.
+    // New files use SQLite. Text destinations stay text (v2 for extended records).
     // A detached SQLite snapshot may update only its original database state.
     // Use BookDatabase::edit for immediately durable individual actions.
     void save(const std::filesystem::path& path) const;
@@ -137,6 +161,9 @@ private:
     std::map<std::string, ExpenseTree, std::less<>> trees_;
     LedgerEntryId post(LedgerEntry entry, NodeId parent = NodeId{1}, std::vector<TagId> tags = {},
         bool replay = false);
+    LedgerEntryId post_expense(EntryKind kind, AccountId cash, Money amount, Date date,
+        std::string description, std::optional<LocationId> location, NodeId parent, std::vector<TagId> tags);
+    void post_next(Schedule& schedule);
     void validate_tree(const ExpenseTree& tree, std::size_t expected) const;
 };
 } // namespace moneta

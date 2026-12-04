@@ -19,6 +19,7 @@ std::int64_t adjusted(std::int64_t amount, std::int64_t delta) {
     return amount + delta;
 }
 
+// O(1) node-kind check.
 bool category(const ExpenseNode& node) {
     return node.kind == NodeKind::root || node.kind == NodeKind::group;
 }
@@ -27,6 +28,7 @@ static_assert(std::is_nothrow_move_assignable_v<Expense>);
 
 } // namespace
 
+// O(root-name bytes) to validate the only initial node.
 ExpenseTree::ExpenseTree(Currency currency, std::string root_name)
     : currency_(std::move(currency)) {
     validate_name(root_name);
@@ -34,12 +36,14 @@ ExpenseTree::ExpenseTree(Currency currency, std::string root_name)
         {}, {}, {}, 0, {}});
 }
 
+// O(n + tag definitions + references + text); derived caches are not copied.
 ExpenseTree::ExpenseTree(const ExpenseTree& other)
     : currency_(other.currency_), tags_(other.tags_), nodes_(other.nodes_),
       expenses_(other.expenses_), notes_(other.notes_), tag_nodes_(other.tag_nodes_),
       next_id_(other.next_id_), revision_(other.revision_), data_revision_(other.data_revision_),
       cache_entries_(other.cache_entries_), cache_rows_(other.cache_rows_) {}
 
+// Same cost as the copy constructor, plus reclamation of the old destination.
 ExpenseTree& ExpenseTree::operator=(const ExpenseTree& other) {
     if (this != &other) {
         ExpenseTree candidate{other};
@@ -52,6 +56,7 @@ ExpenseTree& ExpenseTree::operator=(const ExpenseTree& other) {
     return *this;
 }
 
+// The node, metadata and note accessors are expected O(1) hash lookups.
 const ExpenseNode& ExpenseTree::node(NodeId id) const { return nodes_.at(id.value); }
 ExpenseNode& ExpenseTree::mutable_node(NodeId id) { return nodes_.at(id.value); }
 const Expense& ExpenseTree::expense(NodeId id) const { return expenses_.at(id.value); }
@@ -65,6 +70,7 @@ std::string_view ExpenseTree::note(NodeId id) const {
     return found == notes_.end() ? std::string_view{} : std::string_view{found->second};
 }
 
+// O(k) for the requested slice, not all siblings.
 std::vector<NodeId> ExpenseTree::children(NodeId id, std::size_t offset, std::size_t limit) const {
     const auto& ids = node(id).children;
     if (offset >= ids.size()) {
@@ -75,6 +81,7 @@ std::vector<NodeId> ExpenseTree::children(NodeId id, std::size_t offset, std::si
         ids.begin() + static_cast<std::ptrdiff_t>(offset + count)};
 }
 
+// O(h) for path height h. Hash operation bounds throughout this file are expected.
 bool ExpenseTree::is_descendant(NodeId id, NodeId ancestor) const {
     (void)node(id);
     (void)node(ancestor);
@@ -88,6 +95,7 @@ bool ExpenseTree::is_descendant(NodeId id, NodeId ancestor) const {
     return false;
 }
 
+// O(name bytes) worst case.
 void ExpenseTree::validate_name(const std::string& name) {
     if (name.empty() || std::all_of(name.begin(), name.end(), [](unsigned char c) {
         return std::isspace(c) != 0;
@@ -96,6 +104,7 @@ void ExpenseTree::validate_name(const std::string& name) {
     }
 }
 
+// Amount, expense metadata and ID allocation checks below are O(1).
 void ExpenseTree::validate_amount(const Money& amount) const {
     if (amount.currency() != currency_ || amount.minor_units() < 0) {
         throw std::invalid_argument("Amount must be nonnegative and match the tree currency/scale");
@@ -140,6 +149,7 @@ void ExpenseTree::touch(bool data_changed) {
     }
 }
 
+// O(t) for sorted tags, O(t log(t+1)) otherwise; Q(t) below denotes this cost.
 std::vector<TagId> ExpenseTree::normalize_tags(std::vector<TagId> ids) const {
     for (const auto id : ids) {
         tags_.get(id);
@@ -169,6 +179,7 @@ void ExpenseTree::attach_tags(NodeId id, const std::vector<TagId>& ids) {
     }
 }
 
+// O(t) for the node's t explicit references, independent of descendants.
 void ExpenseTree::detach_tags(NodeId id, const std::vector<TagId>& ids) noexcept {
     for (const auto tag_id : ids) {
         auto found = tag_nodes_.find(tag_id.value);
@@ -181,6 +192,7 @@ void ExpenseTree::detach_tags(NodeId id, const std::vector<TagId>& ids) noexcept
     }
 }
 
+// Create/find/rename by name: O(processed name bytes); get by numeric ID: O(1).
 TagId ExpenseTree::create_tag(std::string_view name) {
     if (const auto found = tags_.find(name)) {
         return *found;
@@ -198,6 +210,7 @@ void ExpenseTree::rename_tag(TagId id, std::string_view name) {
     touch(false);
 }
 
+// O(m*t + key bytes): remove from m explicit nodes with at most t tags each.
 void ExpenseTree::erase_tag(TagId id) {
     tags_.get(id);
     const auto found = tag_nodes_.find(id.value);
@@ -213,6 +226,7 @@ void ExpenseTree::erase_tag(TagId id) {
     touch(false);
 }
 
+// O(Q(new tags) + old tags) to reconcile the node and inverted postings.
 void ExpenseTree::set_tags(NodeId id, std::vector<TagId> ids) {
     auto& current = mutable_node(id);
     ids = normalize_tags(std::move(ids));
@@ -229,6 +243,7 @@ void ExpenseTree::set_tags(NodeId id, std::vector<TagId> ids) {
     touch(false);
 }
 
+// Add/remove one tag: O(t), including shifts/copies of the sorted vector.
 void ExpenseTree::add_tag(NodeId id, TagId tag_id) {
     tags_.get(tag_id);
     auto ids = node(id).tags;
@@ -249,12 +264,14 @@ void ExpenseTree::remove_tag(NodeId id, TagId tag_id) {
     }
 }
 
+// O(log(t+1)) with sorted explicit tags.
 bool ExpenseTree::has_explicit_tag(NodeId id, TagId tag_id) const {
     tags_.get(tag_id);
     const auto& ids = node(id).tags;
     return std::binary_search(ids.begin(), ids.end(), tag_id);
 }
 
+// O(h log(t+1)) across the ancestor path.
 bool ExpenseTree::has_tag(NodeId id, TagId tag_id) const {
     (void)node(id);
     tags_.get(tag_id);
@@ -268,6 +285,7 @@ bool ExpenseTree::has_tag(NodeId id, TagId tag_id) const {
     return false;
 }
 
+// O(h + A log(A+1)) for A explicit tag references along the path.
 std::vector<TagId> ExpenseTree::effective_tags(NodeId id) const {
     (void)node(id);
     std::vector<TagId> result;
@@ -281,6 +299,7 @@ std::vector<TagId> ExpenseTree::effective_tags(NodeId id) const {
     return result;
 }
 
+// O(m) to copy the m explicit posting IDs.
 std::vector<NodeId> ExpenseTree::explicit_nodes(TagId id) const {
     tags_.get(id);
     std::vector<NodeId> result;
@@ -303,6 +322,7 @@ void ExpenseTree::validate_delta(NodeId id, std::int64_t delta) const {
     }
 }
 
+// O(h), updating one cached sum per ancestor.
 void ExpenseTree::apply_delta(NodeId id, std::int64_t delta) {
     while (id.value != 0) {
         auto& current = mutable_node(id);
@@ -311,6 +331,7 @@ void ExpenseTree::apply_delta(NodeId id, std::int64_t delta) {
     }
 }
 
+// Amortized O(1 + Q(t) + name bytes); an empty category changes no totals.
 NodeId ExpenseTree::add_group(NodeId parent_id, std::string name, std::vector<TagId> ids) {
     validate_name(name);
     auto& parent = mutable_node(parent_id);
@@ -337,6 +358,7 @@ NodeId ExpenseTree::add_group(NodeId parent_id, std::string name, std::vector<Ta
     return id;
 }
 
+// Amortized O(h + Q(t) + name bytes), excluding caller-side metadata copies.
 NodeId ExpenseTree::add_expense(NodeId parent_id, std::string name, Expense value,
     std::vector<TagId> ids) {
     validate_name(name);
@@ -370,6 +392,7 @@ NodeId ExpenseTree::add_expense(NodeId parent_id, std::string name, Expense valu
     return id;
 }
 
+// Rename/set_note: O(processed text bytes), no ancestor sum changes.
 void ExpenseTree::rename(NodeId id, std::string name) {
     validate_name(name);
     auto& current = mutable_node(id);
@@ -394,6 +417,7 @@ void ExpenseTree::set_note(NodeId id, std::string text) {
     touch(false);
 }
 
+// O(h) to correct an amount; otherwise O(1) after receiving the metadata.
 void ExpenseTree::update_expense(NodeId id, Expense value) {
     auto& current = mutable_node(id);
     if (current.kind != NodeKind::transaction) {
@@ -417,6 +441,7 @@ void ExpenseTree::update_expense(NodeId id, Expense value) {
     touch(data_changed);
 }
 
+// O(h); validate the complete path before changing the owning receipt.
 void ExpenseTree::update_item(NodeId id, Money amount) {
     auto& current = mutable_node(id);
     if (current.kind != NodeKind::item || !current.children.empty()) {
@@ -435,6 +460,7 @@ void ExpenseTree::update_item(NodeId id, Money amount) {
     touch();
 }
 
+// Amortized O(h + d) for ancestry and removing a child from d source siblings.
 void ExpenseTree::move(NodeId id, NodeId destination) {
     auto& current = mutable_node(id);
     auto& parent = mutable_node(destination);
@@ -486,6 +512,7 @@ void ExpenseTree::move(NodeId id, NodeId destination) {
     touch();
 }
 
+// O(s) time and space for s nodes in the subtree.
 std::vector<NodeId> ExpenseTree::subtree_ids(NodeId id) const {
     (void)node(id);
     std::vector<NodeId> result{id};
@@ -496,6 +523,7 @@ std::vector<NodeId> ExpenseTree::subtree_ids(NodeId id) const {
     return result;
 }
 
+// O(s + removed tag references); no full-tree scan.
 void ExpenseTree::erase_records(const std::vector<NodeId>& ids) noexcept {
     for (const auto id : ids) {
         const auto found = nodes_.find(id.value);
@@ -508,6 +536,7 @@ void ExpenseTree::erase_records(const std::vector<NodeId>& ids) noexcept {
     }
 }
 
+// O(s + removed tag references + new items + sum Q(new tags) + name bytes).
 std::vector<NodeId> ExpenseTree::split(NodeId id, std::vector<ExpenseSplit> items) {
     auto& current = mutable_node(id);
     if ((current.kind != NodeKind::transaction && current.kind != NodeKind::item) || items.size() < 2) {
@@ -562,6 +591,7 @@ std::vector<NodeId> ExpenseTree::split(NodeId id, std::vector<ExpenseSplit> item
     return result;
 }
 
+// O(s + removed tag references); the cached sum does not change.
 void ExpenseTree::merge(NodeId id) {
     auto& current = mutable_node(id);
     if (current.kind != NodeKind::transaction && current.kind != NodeKind::item) {
@@ -577,6 +607,7 @@ void ExpenseTree::merge(NodeId id) {
     touch();
 }
 
+// O(d + selected items + Q(t) + name bytes) to preserve sibling order.
 NodeId ExpenseTree::group_items(NodeId parent_id, std::vector<NodeId> selected,
     std::string name, std::vector<TagId> ids) {
     auto& parent = mutable_node(parent_id);
@@ -627,6 +658,7 @@ NodeId ExpenseTree::group_items(NodeId parent_id, std::vector<NodeId> selected,
     return id;
 }
 
+// O(d + p + child tag references + p*t) for p promoted children and t group tags.
 void ExpenseTree::ungroup_items(NodeId id) {
     const auto& current = node(id);
     if (current.kind != NodeKind::item || current.children.empty()) {
@@ -678,6 +710,7 @@ void ExpenseTree::ungroup_items(NodeId id) {
     touch();
 }
 
+// O(s + h + d + removed tag references), including unlinking ordered siblings.
 Money ExpenseTree::erase_subtree(NodeId id) {
     const auto& current = node(id);
     if (current.kind == NodeKind::root) {
@@ -704,6 +737,7 @@ Money ExpenseTree::erase_subtree(NodeId id) {
     return result;
 }
 
+// One authoritative tree copy + sum of insertion costs + old storage reclamation.
 std::vector<NodeId> ExpenseTree::import_expenses(std::vector<NewExpense> batch) {
     if (batch.empty()) {
         return {};
@@ -719,6 +753,7 @@ std::vector<NodeId> ExpenseTree::import_expenses(std::vector<NewExpense> batch) 
     return ids;
 }
 
+// O(n log(n+1) + T log(T+1) + references/text) for n nodes, T tag definitions.
 TreeSnapshot ExpenseTree::snapshot() const {
     TreeSnapshot result{currency_, next_id_, tags_.next_id(), tags_.definitions(), {}, {}, {}};
     result.nodes.reserve(nodes_.size());
@@ -741,6 +776,7 @@ TreeSnapshot ExpenseTree::snapshot() const {
     return result;
 }
 
+// O(n + T + references/text) expected, validating the complete graph iteratively.
 ExpenseTree ExpenseTree::from_snapshot(TreeSnapshot snapshot) {
     ExpenseTree tree{snapshot.currency};
     tree.tags_.restore(std::move(snapshot.tags), snapshot.next_tag_id);
@@ -785,8 +821,6 @@ ExpenseTree ExpenseTree::from_snapshot(TreeSnapshot snapshot) {
     }
     struct Frame { NodeId id; NodeId parent; NodeId transaction; };
     std::vector<Frame> pending{{tree.root_id(), {}, {}}};
-    std::vector<NodeId> preorder;
-    preorder.reserve(tree.nodes_.size());
     std::unordered_set<std::uint64_t> visited;
     visited.reserve(tree.nodes_.size());
     while (!pending.empty()) {
@@ -818,38 +852,34 @@ ExpenseTree ExpenseTree::from_snapshot(TreeSnapshot snapshot) {
         if (current.transaction_id != owner) {
             throw std::invalid_argument("Invalid transaction ownership");
         }
-        preorder.push_back(frame.id);
         tree.attach_tags(frame.id, current.tags);
+        // Stored child totals are already available. Check each local sum
+        // while traversing its edges; no postorder list or second tree pass.
+        std::int64_t sum = 0;
         for (auto it = current.children.rbegin(); it != current.children.rend(); ++it) {
+            sum = adjusted(sum, tree.node(*it).amount_minor_units);
             pending.push_back(Frame{*it, frame.id, owner});
         }
-    }
-    if (visited.size() != tree.nodes_.size()) {
-        throw std::invalid_argument("Disconnected stored nodes");
-    }
-    for (auto it = preorder.rbegin(); it != preorder.rend(); ++it) {
-        const auto& current = tree.node(*it);
-        if (!current.children.empty() || category(current)) {
-            std::int64_t sum = 0;
-            for (const auto child : current.children) {
-                sum = adjusted(sum, tree.node(child).amount_minor_units);
-            }
-            if (sum != current.amount_minor_units) {
-                throw std::invalid_argument("Stored amount disagrees with child sums");
-            }
+        if ((!current.children.empty() || category(current)) && sum != current.amount_minor_units) {
+            throw std::invalid_argument("Stored amount disagrees with child sums");
         }
         if (current.kind == NodeKind::transaction &&
             tree.expense(current.id).amount.minor_units() != current.amount_minor_units) {
             throw std::invalid_argument("Stored purchase total disagrees with components");
         }
     }
+    if (visited.size() != tree.nodes_.size()) {
+        throw std::invalid_argument("Disconnected stored nodes");
+    }
     return tree;
 }
 
+// Same cost as from_snapshot plus disposal of the replaced tree.
 void ExpenseTree::restore(TreeSnapshot snapshot) {
     replace_validated(from_snapshot(std::move(snapshot)));
 }
 
+// O(1) state transfer plus reclamation of old storage and candidate cache entries.
 void ExpenseTree::replace_validated(ExpenseTree&& candidate) {
     candidate.next_id_ = std::max(candidate.next_id_, next_id_);
     candidate.tags_.next_id_ = std::max(candidate.tags_.next_id_, tags_.next_id());

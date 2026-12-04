@@ -4,10 +4,12 @@
 
 namespace moneta {
 
+// O(discarded snapshot storage); O(1) when within capacity.
 void ExpenseHistory::trim(std::deque<TreeSnapshot>& entries) {
     while (entries.size() > capacity_) entries.pop_front();
 }
 
+// One sorted tree snapshot plus O(discarded storage); O(1) when disabled.
 void ExpenseHistory::checkpoint(const ExpenseTree& tree) {
     if (capacity_ == 0) return;
     undo_.push_back(tree.snapshot());
@@ -15,6 +17,7 @@ void ExpenseHistory::checkpoint(const ExpenseTree& tree) {
     trim(undo_);
 }
 
+// Undo/redo each take one sorted snapshot, one linear restore and eviction costs.
 bool ExpenseHistory::undo(ExpenseTree& tree) {
     if (undo_.empty()) return false;
     // Allocate the opposite entry before changing the tree. On failure,
@@ -45,6 +48,7 @@ bool ExpenseHistory::redo(ExpenseTree& tree) {
     return true;
 }
 
+// set_capacity and clear: O(discarded snapshot storage).
 void ExpenseHistory::set_capacity(std::size_t capacity) {
     capacity_ = capacity;
     trim(undo_);

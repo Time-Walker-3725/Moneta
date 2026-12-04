@@ -8,11 +8,13 @@
 namespace moneta {
 namespace {
 
+// O(1): ASCII classification is independent of locale.
 bool ascii_space(char value) noexcept {
     return value == ' ' || value == '\t' || value == '\n' ||
         value == '\r' || value == '\f' || value == '\v';
 }
 
+// trim and display_name: O(B) for B input bytes; no allocation.
 std::string_view trim(std::string_view text) noexcept {
     while (!text.empty() && ascii_space(text.front())) {
         text.remove_prefix(1);
@@ -33,6 +35,7 @@ std::string_view display_name(std::string_view name) noexcept {
 
 } // namespace
 
+// O(B) to build a case-insensitive key.
 std::string TagRegistry::normalize(std::string_view name) {
     std::string key{display_name(name)};
     for (char& value : key) {
@@ -43,6 +46,7 @@ std::string TagRegistry::normalize(std::string_view name) {
     return key;
 }
 
+// Expected O(B) time to normalize, hash and store B name bytes.
 TagId TagRegistry::create(std::string_view name) {
     auto key = normalize(name);
     if (key.empty()) {
@@ -73,6 +77,7 @@ TagId TagRegistry::create(std::string_view name) {
     return id;
 }
 
+// Expected O(B) by name, expected O(1) for get by numeric ID.
 std::optional<TagId> TagRegistry::find(std::string_view name) const {
     const auto key = normalize(name);
     if (const auto found = ids_by_key_.find(key); found != ids_by_key_.end()) {
@@ -85,6 +90,7 @@ const TagDefinition& TagRegistry::get(TagId id) const {
     return definitions_.at(id.value);
 }
 
+// Expected O(old + new name bytes), including the index update.
 void TagRegistry::rename(TagId id, std::string_view name) {
     auto& definition = definitions_.at(id.value);
     auto key = normalize(name);
@@ -112,6 +118,7 @@ void TagRegistry::rename(TagId id, std::string_view name) {
     ids_by_key_.erase(key);
 }
 
+// Expected O(key bytes) to remove the name and ID entries.
 void TagRegistry::erase(TagId id) {
     const auto found = definitions_.find(id.value);
     if (found == definitions_.end()) {
@@ -121,6 +128,7 @@ void TagRegistry::erase(TagId id) {
     definitions_.erase(found);
 }
 
+// O(T log(T+1) + text bytes) to return T definitions in stable ID order.
 std::vector<TagDefinition> TagRegistry::definitions() const {
     std::vector<TagDefinition> result;
     result.reserve(definitions_.size());
@@ -134,6 +142,7 @@ std::vector<TagDefinition> TagRegistry::definitions() const {
     return result;
 }
 
+// Expected O(T + text bytes) to validate and replace the registry, plus old storage disposal.
 void TagRegistry::restore(std::vector<TagDefinition> definitions, std::uint64_t next_id) {
     if (next_id == 0) {
         throw std::invalid_argument("The next tag ID must be nonzero");

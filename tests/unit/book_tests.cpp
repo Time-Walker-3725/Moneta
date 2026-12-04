@@ -105,6 +105,75 @@ void interest_and_recurrence() {
         "Failure in catch-up retains first success and leaves next occurrence due");
 }
 
+// Fixed-size scenario. Check balances independently of the scheduling code.
+void recurring_movements() {
+    Book book;
+    const auto cash = book.open_account("Checking", usd);
+    const auto wallet = book.open_account("Wallet", usd);
+    const auto yen = book.open_account("Yen", jpy);
+    const auto loan = book.open_account("Loan", usd, AccountKind::payable);
+    const auto place = book.add_location("Online");
+    const auto salary = book.add_schedule(EntryKind::income, cash, dollars(1000), "Salary",
+        start, Frequency::weekly);
+    book.add_schedule(EntryKind::transfer, cash, dollars(100), "Savings",
+        start, Frequency::monthly, {}, {.destination = wallet});
+    book.add_schedule(EntryKind::transfer, cash, dollars(30), "FX",
+        start, Frequency::monthly, {}, {.destination = yen, .received = Money{45, jpy}});
+    book.add_schedule(EntryKind::principal, loan, dollars(400), "Borrow",
+        start, Frequency::monthly, {}, {.destination = cash});
+    const auto repayment = book.add_schedule(EntryKind::principal, cash, dollars(100), "Repay",
+        start, Frequency::monthly, {}, {.destination = loan});
+    const auto investment = book.add_schedule(EntryKind::invest, cash, dollars(50), "Deposit",
+        start, Frequency::monthly, {}, {.annual_basis_points = 525});
+    const auto subscription = book.add_schedule(EntryKind::subscription, cash, dollars(20), "Music",
+        start, Frequency::weekly, place);
+    const Date cutoff = year{2024}/February/7;
+    check(book.run_due(cutoff, 0) == 0 && book.run_due(year{2024}/January/30) == 0,
+        "Registration, zero limit and early cutoff post nothing");
+    check(book.run_due(cutoff, 3) == 3 && book.journal().back().description == "FX",
+        "Batch limit and same-day ordering use schedule ID");
+    check(book.run_due(cutoff) == 6 && book.run_due(cutoff) == 0, "Catch up once across all schedules");
+    check(book.account(cash).balance == dollars(2080) && book.account(loan).balance == dollars(-300) &&
+        book.account(wallet).balance == dollars(100) && book.account(yen).balance == Money{45, jpy},
+        "Scheduled cash, FX, and debt legs balance");
+    check(book.entry(LedgerEntryId{8}).date == cutoff && book.entry(LedgerEntryId{8}).kind == EntryKind::income &&
+        book.journal().back().kind == EntryKind::subscription, "Chronological catch-up across weekly schedules");
+    check(book.income_total(cash, {start, cutoff}) == dollars(2000) &&
+        book.spending_by_location(usd, NodeId{1}).at(place) == dollars(40), "Transfers and principal are not spending or income");
+    check(book.schedule(salary).next == year{2024}/February/14, "Weekly income advances by seven days");
+    book.cancel(subscription);
+    check(book.run_due(subscription, year{2025}/March/1) == 0, "Cancelled subscription stays stopped");
+    check(book.run_due(investment, year{2024}/February/29) == 1 && book.investments().size() == 2 &&
+        book.investments().back().annual_basis_points == 525 && book.investments().back().start == year{2024}/February/29 &&
+        book.schedule(investment).next == year{2024}/March/31, "Monthly contributions open separate dated lots");
+    book.redeem(InvestmentId{1}, cutoff);
+    check(!book.investment(InvestmentId{2}).redeemed, "Redeeming one lot leaves the next independent");
+
+    book.principal(cash, loan, dollars(250), cutoff); // Only 50 left outstanding.
+    const auto before = book.account(cash).balance;
+    const auto postings = book.journal().size();
+    rejects([&]{ book.run_due(repayment, year{2024}/February/29); });
+    check(book.account(cash).balance == before && book.journal().size() == postings &&
+        book.schedule(repayment).next == year{2024}/February/29, "Overpayment changes neither leg nor cursor");
+    book.principal(loan, cash, dollars(50), cutoff);
+    check(book.run_due(repayment, year{2024}/February/29) == 1 && book.account(loan).balance == dollars(0),
+        "Retry posts exactly once after principal becomes available");
+
+    auto invalid = [&](EntryKind kind, ScheduleTerms terms) {
+        rejects([&]{ book.add_schedule(kind, cash, dollars(10), "Invalid", start, Frequency::weekly, {}, terms); });
+    };
+    invalid(EntryKind::transfer, {});
+    invalid(EntryKind::transfer, {.destination = cash});
+    invalid(EntryKind::transfer, {.destination = yen});
+    invalid(EntryKind::transfer, {.destination = wallet, .received = dollars(9)});
+    invalid(EntryKind::transfer, {.destination = loan});
+    invalid(EntryKind::principal, {.destination = wallet});
+    invalid(EntryKind::principal, {.destination = loan, .received = dollars(10)});
+    invalid(EntryKind::income, {.annual_basis_points = 2});
+    invalid(EntryKind::redeem, {});
+    check(book.schedules().size() == 7, "Invalid templates rejected before registration");
+}
+
 void legacy_tree() {
     Book b;
     auto cash = b.open_account("Cash", usd);
@@ -191,6 +260,7 @@ int main() {
     try {
         accounts_and_loans();
         interest_and_recurrence();
+        recurring_movements();
         legacy_tree();
         const auto path = std::filesystem::temp_directory_path() /
             ("moneta-book-test-" + std::to_string(steady_clock::now().time_since_epoch().count()));

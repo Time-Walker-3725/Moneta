@@ -72,7 +72,7 @@ public:
     // Explicit database, foreign-key and live-state verification in one read transaction.
     void verify() const;
 
-    // Imports a version-1 text book into a fresh database in a single revision.
+    // Imports a version-1 or version-2 text book into a fresh database in a single revision.
     RevisionId import_legacy(const std::filesystem::path& source);
     // Online SQLite backup, including other branches and the redo cursor.
     // The destination must be new.

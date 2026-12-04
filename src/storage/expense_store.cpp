@@ -19,6 +19,7 @@ namespace {
 
 using namespace storage_detail;
 
+// O(B) to escape and write B input bytes.
 void csv_text(std::ostream& output, std::string_view value) {
     output.put('"');
     for (const char character : value) {
@@ -30,6 +31,7 @@ void csv_text(std::ostream& output, std::string_view value) {
 
 // Length-prefixed names make a tag-list field unambiguous even when a tag
 // contains a separator, quote or newline. E.g. 4:Work12:Subscription.
+// Expected O(tag count + output bytes) with amortized string appends.
 std::string tag_names(const ExpenseTree& tree, const std::vector<TagId>& tags) {
     std::string result;
     for (const auto id : tags) {
@@ -41,6 +43,7 @@ std::string tag_names(const ExpenseTree& tree, const std::vector<TagId>& tags) {
     return result;
 }
 
+// O(1) for bounded calendar years, months and days.
 std::string date_text(Date date) {
     std::ostringstream result;
     result.imbue(std::locale::classic());
@@ -54,6 +57,7 @@ std::string date_text(Date date) {
 
 } // namespace
 
+// O(n log(n+1) + T log(T+1) + output bytes): snapshot then serialize.
 void save_tree(std::ostream& output, const ExpenseTree& tree) {
     StreamFormat formatting{output};
     const auto snapshot = tree.snapshot();
@@ -95,6 +99,7 @@ void save_tree(std::ostream& output, const ExpenseTree& tree) {
     if (!output) throw std::runtime_error("Failed to write Moneta expense file");
 }
 
+// Expected O(nodes + tags + references + input bytes), including graph validation.
 ExpenseTree storage_detail::read_tree_record(Reader& reader, LoadLimits limits) {
     reader.expect("MONETA_EXPENSE_TREE");
     if (reader.number<unsigned>() != 1)
@@ -178,6 +183,7 @@ ExpenseTree storage_detail::read_tree_record(Reader& reader, LoadLimits limits) 
     return ExpenseTree::from_snapshot(std::move(snapshot));
 }
 
+// Same as read_tree_record plus scanning trailing whitespace.
 ExpenseTree load_tree(std::istream& input, LoadLimits limits) {
     StreamFormat formatting{input};
     Reader reader{input, limits};
@@ -187,6 +193,7 @@ ExpenseTree load_tree(std::istream& input, LoadLimits limits) {
     return tree;
 }
 
+// File wrappers take save_tree/load_tree time plus filesystem I/O.
 void save_tree_file(const std::filesystem::path& path, const ExpenseTree& tree) {
     atomic_write(path, [&](std::ostream& out) { save_tree(out, tree); });
 }
@@ -197,6 +204,7 @@ ExpenseTree load_tree_file(const std::filesystem::path& path, LoadLimits limits)
     return load_tree(input, limits);
 }
 
+// Leaf query plus O(k*(h + A log(A+1)) + output bytes) for k rows and at most A ancestor tags.
 void export_expenses_csv(std::ostream& output, const ExpenseTree& tree,
     NodeId subtree, const QueryFilter& filter) {
     StreamFormat formatting{output};

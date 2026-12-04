@@ -6,6 +6,7 @@
 namespace moneta {
 namespace {
 using namespace storage_detail;
+// O(1): inspect the fixed 16-byte file header.
 bool sqlite_file(const std::filesystem::path& path) {
     std::ifstream in{path, std::ios::binary};
     char header[16];
@@ -13,6 +14,7 @@ bool sqlite_file(const std::filesystem::path& path) {
         std::string_view("SQLite format 3\0",16);
 }
 
+// O(1) for each scalar date, ID and calendar membership check below.
 auto serial_day(Date date) {
     return std::chrono::sys_days{date}.time_since_epoch().count();
 }
@@ -30,6 +32,7 @@ std::optional<LocationId> read_location(Reader& reader) {
     return id ? std::optional{LocationId{id}} : std::nullopt;
 }
 
+// O(description bytes); parse both legs before replay.
 LedgerEntry read_posting(Reader& reader) {
     const auto kind = static_cast<EntryKind>(reader.number<int>());
     return {kind, read_day(reader), AccountId{reader.number<std::uint64_t>()},
@@ -38,6 +41,7 @@ LedgerEntry read_posting(Reader& reader) {
         NodeId{reader.number<std::uint64_t>()}, read_location(reader), reader.quoted()};
 }
 
+// O(1); never enumerate past occurrences to validate a saved cursor.
 bool is_occurrence(const Schedule& s, Date date) {
     using namespace std::chrono;
     if (date < s.first) return false;
@@ -48,8 +52,17 @@ bool is_occurrence(const Schedule& s, Date date) {
     return (s.frequency != Frequency::yearly || date.month() == s.first.month())
         && date.day() == std::min(s.first.day(), (month/last).day());
 }
+
+// O(1). Version 2 adds subscription postings and kind-specific schedule terms.
+unsigned book_version(Reader& reader) {
+    reader.expect("MONETA_BOOK");
+    const auto version = reader.number<unsigned>();
+    if (version != 1 && version != 2) throw std::runtime_error("Unsupported Moneta book version");
+    return version;
+}
 } // namespace
 
+// O(payload bytes).
 LedgerEntry storage_detail::decode_posting(const std::string& text, LoadLimits limits) {
     std::istringstream in{text};
     StreamFormat formatting{in};
@@ -57,14 +70,13 @@ LedgerEntry storage_detail::decode_posting(const std::string& text, LoadLimits l
     return read_posting(reader);
 }
 
+// O(1) format dispatch followed by one full text export or SQLite snapshot edit.
 void Book::save(const std::filesystem::path& path) const {
     if (std::filesystem::exists(path) && std::filesystem::file_size(path) && !sqlite_file(path)) {
         std::ifstream in{path,std::ios::binary};
         StreamFormat formatting{in};
         Reader header{in,{}};
-        header.expect("MONETA_BOOK");
-        if (header.number<unsigned>() != 1)
-            throw std::runtime_error("Destination has an unrecognized book format");
+        book_version(header);
         export_legacy(path);
         return;
     }
@@ -72,11 +84,17 @@ void Book::save(const std::filesystem::path& path) const {
     db.save_snapshot(*this);
 }
 
+// O(J + S + B + sum of tree snapshot costs), J postings, S schedules, B bytes.
 void Book::export_legacy(const std::filesystem::path& path) const {
     if (sqlite_file(path)) throw std::invalid_argument("Choose a separate file for legacy export");
     atomic_write(path, [&](std::ostream& out) {
         StreamFormat formatting{out};
-        out << "MONETA_BOOK 1\nACCOUNTS " << accounts_.size() << '\n';
+        const bool extended = std::any_of(schedules_.begin(), schedules_.end(), [](const Schedule& s) {
+            return s.kind != EntryKind::income && s.kind != EntryKind::expense;
+        }) || std::any_of(entries_.begin(), entries_.end(), [](const LedgerEntry& e) {
+            return e.kind == EntryKind::subscription;
+        });
+        out << "MONETA_BOOK " << (extended ? 2 : 1) << "\nACCOUNTS " << accounts_.size() << '\n';
         for (const auto& a : accounts_) {
             const auto c = a.balance.currency();
             out << std::quoted(a.name) << ' ' << static_cast<int>(a.kind) << ' '
@@ -97,20 +115,14 @@ void Book::export_legacy(const std::filesystem::path& path) const {
                 << e.location.value_or(LocationId{}).value << ' ' << std::quoted(e.description) << '\n';
         }
         out << "SCHEDULES " << schedules_.size() << '\n';
-        for (const auto& s : schedules_) {
-            out << static_cast<int>(s.kind) << ' ' << s.account.value << ' ' << s.amount.minor_units()
-                << ' ' << std::quoted(s.description) << ' ' << serial_day(s.first) << ' '
-                << static_cast<int>(s.frequency) << ' ' << s.location.value_or(LocationId{}).value
-                << ' ' << static_cast<unsigned>(s.next.has_value());
-            if (s.next) out << ' ' << serial_day(*s.next);
-            out << '\n';
-        }
+        for (const auto& s : schedules_) out << encode_schedule(s) << '\n';
         out << "TREES " << trees_.size() << '\n';
         for (const auto& [code, tree] : trees_) save_tree(out, tree);
         out << "END\n";
     });
 }
 
+// O(1) format dispatch plus the respective text/SQLite loading cost.
 Book Book::load(const std::filesystem::path& path, LoadLimits limits) {
     if (sqlite_file(path)) return BookDatabase::read_snapshot(path,limits);
     std::ifstream input{path, std::ios::binary};
@@ -118,11 +130,11 @@ Book Book::load(const std::filesystem::path& path, LoadLimits limits) {
     return read(input, limits);
 }
 
+// Expected O(B + R log(C+1)) for B bytes, R records/references, C currencies.
 Book Book::read(std::istream& input, LoadLimits limits) {
     StreamFormat formatting{input};
     Reader reader{input, limits};
-    reader.expect("MONETA_BOOK");
-    if (reader.number<unsigned>() != 1) throw std::runtime_error("Unsupported Moneta book version");
+    const auto version = book_version(reader);
     auto section = [&](std::string_view name) {
         reader.expect(name);
         return reader.count(limits.max_nodes);
@@ -154,24 +166,32 @@ Book Book::read(std::istream& input, LoadLimits limits) {
         const auto kind = record.kind;
         if (kind == EntryKind::invest && record.investment.value != ++funded) invalid_file();
         if (kind == EntryKind::redeem && record.investment.value > funded) invalid_file();
-        if (kind == EntryKind::expense)
+        if (version == 1 && kind == EntryKind::subscription) invalid_file();
+        if (creates_receipt(kind))
             ++purchase_counts[std::string(book.account(record.account).balance.currency().code())];
         book.post(std::move(record), {}, {}, true);
     }
     if (funded != book.investments_.size()) invalid_file();
     for (auto count = section("SCHEDULES"); count; --count) {
         const auto kind = static_cast<EntryKind>(reader.number<int>());
-        const AccountId cash{reader.number<std::uint64_t>()};
-        const Money amount{reader.number<std::int64_t>(), book.account(cash).balance.currency()};
+        const AccountId source{reader.number<std::uint64_t>()};
+        const Money amount{reader.number<std::int64_t>(), book.account(source).balance.currency()};
         auto text = reader.quoted();
         const auto first = read_day(reader);
         const auto frequency = static_cast<Frequency>(reader.number<int>());
-        const auto id = book.add_schedule(kind, cash, amount, std::move(text), first, frequency, read_location(reader));
-        if (reader.count(1)) {
-            const auto next = read_day(reader);
-            if (!is_occurrence(book.schedule(id), next)) invalid_file();
-            book.schedules_.back().next = next;
-        } else book.cancel(id);
+        const auto location = read_location(reader);
+        std::optional<Date> next;
+        if (reader.count(1)) next = read_day(reader);
+        ScheduleTerms terms;
+        if (version == 1 && kind != EntryKind::income && kind != EntryKind::expense) invalid_file();
+        if (kind == EntryKind::transfer || kind == EntryKind::principal)
+            terms.destination = AccountId{reader.number<std::uint64_t>()};
+        if (kind == EntryKind::transfer)
+            terms.received = Money{reader.number<std::int64_t>(), book.account(terms.destination).balance.currency()};
+        if (kind == EntryKind::invest) terms.annual_basis_points = reader.number<std::uint32_t>();
+        const auto id = book.add_schedule(kind, source, amount, std::move(text), first, frequency, location, terms);
+        if (next && !is_occurrence(book.schedule(id), *next)) invalid_file();
+        book.schedules_.back().next = next;
     }
     const auto currencies = section("TREES");
     if (currencies != book.trees_.size()) invalid_file();

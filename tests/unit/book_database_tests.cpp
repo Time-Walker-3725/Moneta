@@ -146,6 +146,55 @@ void interrupted_write(const std::filesystem::path& dir) {
 }
 #endif
 
+// Fixed-size round trip through both codecs; undo/redo must move the schedule
+// cursors, investment lots, receipts and postings together.
+void recurring_storage(const std::filesystem::path& dir) {
+    const Currency yen{"JPY", 0};
+    const auto path = dir/"schedules.sqlite";
+    const auto text = dir/"schedules.moneta";
+    const Date first = year{2024}/January/31;
+    const Date feb = year{2024}/February/29;
+    const AccountId bank{1}, wallet{2}, loan{3};
+    {
+        BookDatabase db{path};
+        db.edit("Set up schedules", [&](Book& b) {
+            b.open_account("Bank", usd);
+            b.open_account("Yen", yen);
+            b.open_account("Loan", usd, AccountKind::payable);
+            b.add_schedule(EntryKind::transfer, bank, Money{10, usd}, "FX", first,
+                Frequency::monthly, {}, {.destination = wallet, .received = Money{17, yen}});
+            b.add_schedule(EntryKind::principal, loan, Money{400, usd}, "Borrow", first,
+                Frequency::monthly, {}, {.destination = bank});
+            b.add_schedule(EntryKind::invest, bank, Money{50, usd}, "Savings", first,
+                Frequency::monthly, {}, {.annual_basis_points = 350});
+            b.add_schedule(EntryKind::subscription, bank, Money{20, usd}, "Music", first, Frequency::monthly);
+        });
+        db.edit("January payments", [&](Book& b) { check(b.run_due(first) == 4, "January catch-up"); });
+    }
+    BookDatabase db{path};
+    check(db.book().schedule(ScheduleId{1}).next == feb && db.book().investments().size() == 1 &&
+        db.book().expenses(usd).transaction_count() == 1, "Restart retains January receipts, lot and cursors");
+    const auto january = db.head();
+    check(db.edit("Retry January", [&](Book& b) { check(!b.run_due(first), "January already posted"); })
+        == january, "Retry after restart produces no revision");
+    db.edit("February payments", [&](Book& b) { check(b.run_due(feb) == 4, "February catch-up"); });
+    check(db.book().account(bank).balance == Money{640, usd} && db.book().account(wallet).balance == Money{34, yen}
+        && db.book().account(loan).balance == Money{-800, usd}, "Second batch posts saved terms");
+    check(db.undo() && db.head() == january && db.book().schedule(ScheduleId{2}).next == feb &&
+        db.book().investments().size() == 1 && db.redo() && db.book().investments().size() == 2,
+        "Undo and redo never detach a posted batch from its cursors");
+    db.edit("Stop renewal", [](Book& b) { b.cancel(ScheduleId{4}); });
+    db.book().export_legacy(text);
+    auto restored = Book::load(text);
+    check(!restored.schedule(ScheduleId{4}).next && restored.journal().back().kind == EntryKind::subscription &&
+        restored.schedule(ScheduleId{3}).terms.annual_basis_points == 350, "Text restores new kinds and cancellation");
+    check(restored.run_due(year{2024}/March/31) == 3 && restored.account(wallet).balance == Money{51, yen},
+        "Text export preserves settlement amount and original month-end anchor");
+    restored.save(text);
+    check(Book::load(text).investments().size() == 3, "Extended text remains writable");
+    db.verify();
+}
+
 void imports_and_checkpoints(const std::filesystem::path& dir) {
     Book legacy;
     auto cash = legacy.open_account("Cash",usd);
@@ -199,6 +248,7 @@ int main() {
         if (!std::filesystem::create_directory(dir)) throw std::runtime_error("Test directory unavailable");
         history_and_recovery(dir);
         imports_and_checkpoints(dir);
+        recurring_storage(dir);
 #ifdef __unix__
         interrupted_write(dir);
 #endif

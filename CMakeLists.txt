@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 project(Moneta VERSION 0.1.0 LANGUAGES CXX)
 
 find_package(SQLite3 3.33 REQUIRED)
+if(NOT TARGET SQLite3::SQLite3)
+    add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+endif()
 
 add_library(moneta
     src/core/money.cpp
@@ -15,7 +18,7 @@ add_library(moneta
     src/expenses/expense_history.cpp
     src/storage/expense_store.cpp
 )
-target_link_libraries(moneta PRIVATE SQLite::SQLite3)
+target_link_libraries(moneta PRIVATE SQLite3::SQLite3)
 target_include_directories(moneta PUBLIC include)
 target_compile_features(moneta PUBLIC cxx_std_20)
 set_target_properties(moneta PROPERTIES CXX_EXTENSIONS OFF)
@@ -24,10 +27,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(moneta PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_executable(moneta_cli src/cli/main.cpp)
+target_link_libraries(moneta_cli PRIVATE moneta)
+set_target_properties(moneta_cli PROPERTIES OUTPUT_NAME moneta)
+
 include(CTest)
 if(BUILD_TESTING)
+    add_test(NAME terminal_workflow COMMAND ${CMAKE_COMMAND}
+        "-DPROGRAM=$<TARGET_FILE:moneta_cli>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/terminal_workflow.cmake")
     add_executable(book_database_tests tests/unit/book_database_tests.cpp)
-    target_link_libraries(book_database_tests PRIVATE moneta SQLite::SQLite3)
+    target_link_libraries(book_database_tests PRIVATE moneta SQLite3::SQLite3)
     add_test(NAME book_database_tests COMMAND book_database_tests)
     add_executable(book_tests tests/unit/book_tests.cpp)
     target_link_libraries(book_tests PRIVATE moneta)

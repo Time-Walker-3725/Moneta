@@ -153,13 +153,15 @@ Let J be journal entries, U be accounts, V be currencies, G be distinct location
 | `opening`, `income`, `principal`, `transfer` | O(1) plus description bytes | One journal entry, at most two balance updates. |
 | `ExchangeRate::convert`, `interest` | O(1) | Checked scalar arithmetic and one rounding step. |
 | `invest`, `redeem` | O(1) plus name bytes | One journal entry per action, one investment record at funding. |
-| `spend` | Expected amortized O(log(V+1) + h + Q(t) + text bytes) | Journal append and one ordinary tree insertion. |
+| `spend`, `subscription` | Expected amortized O(log(V+1) + h + Q(t) + text bytes) | Journal append and one ordinary tree insertion. |
+| `split_receipt` | O(log(V+1)) + tree split cost | Validates receipt ownership by ID and edits only the affected subtree; no extra posting or book-level tree copy. |
 | `replace_expenses` | O(purchases + log(V+1)) plus reclaiming old storage and cached views | Validates the replacement against journal entries by ID, then moves it into place while preserving ID high-water marks and advancing revision. An lvalue argument also copies the source. |
 | `Book::import_expenses` | Expected O(H + S + imported description bytes) | Stages a book copy, rewrites external ledger IDs, validates and adopts the old tree. O(H + snapshot size) staging space. |
 | `income_total` | O(J) | O(1) working space. Scans posting dates and account IDs, includes realized interest. |
 | `spending_by_location` | Leaf query cost + O(log(V+1) + k log(G+2)) | Aggregates k matching monetary leaves. O(k+G) storage beyond query preparation. |
 | `cancel` | O(1) | Clears one cursor. |
-| `run_due` | O(1) + sum of posting costs over emitted occurrences | Constant calendar arithmetic per occurrence. The caller bounds the batch. |
+| `run_due(id, through, limit)` | O(1) + sum of posting costs over emitted occurrences | Constant calendar arithmetic per occurrence. The caller bounds the batch. |
+| `run_due(through, limit)` | O(Schedules + K log(D+1)) plus K posting costs | Heapify the D due schedules, then merge occurrences by date and schedule ID; O(D) working memory. |
 | `Book::export_legacy`, save to an existing text book | O(file bytes + sum of S over currency trees) | Sequential serialization, one tree snapshot at a time, plus one temporary file. |
 | `Book::read`, load a text book | Expected O(file bytes + (U+J) log(V+1) + total tree nodes, references and tags) | Reads records, replays the journal, validates tree links and recurrence dates. Memory includes the restored book and temporary tree/index data. |
 | Copy book | O(H) | Copies authoritative records. Tree copies omit derived query caches. |

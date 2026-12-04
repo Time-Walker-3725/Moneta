@@ -32,9 +32,9 @@ db.verify();
 db.backup("backups/household-001.sqlite"); // The parent directory must exist.
 ```
 
-Import parses and validates the original version-1 text book, then commits it as one undoable action. The original file remains available. Standalone expense-tree files can still be loaded with `load_tree_file` and imported with `Book::import_expenses` inside a database edit.
+Import parses and validates a version-1 or version-2 text book, then commits it as one undoable action. The original file remains available. Standalone expense-tree files can still be loaded with `load_tree_file` and imported with `Book::import_expenses` inside a database edit.
 
-`Book::save` creates a SQLite database for a new filename. A detached book loaded from SQLite can save back while its originating database state is current. An existing version-1 text destination keeps its format. `Book::export_legacy` explicitly writes a text snapshot of the active state. History and backups use the SQLite format.
+`Book::save` creates a SQLite database for a new filename. A detached book loaded from SQLite can save back while its originating database state is current. Existing text destinations stay text. Text snapshots (including `Book::export_legacy`) retain version 1 when possible; subscription entries or extended schedule kinds require version 2. SQLite keeps the same schema and can read older revisions without rewriting them. History and backups use the SQLite format.
 
 `backup` uses the SQLite online backup API, verifies the copy, and publishes it under a new filename. Use a destination filesystem supporting hard links. The temporary file is created on that same filesystem. Open the backup normally to recover its book, branches, cursor and financial audit. Schedule separate backups according to the amount of data loss you can tolerate.
 

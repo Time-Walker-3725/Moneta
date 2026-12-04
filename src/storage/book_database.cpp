@@ -46,6 +46,7 @@ PRAGMA application_id=1297043010;
 PRAGMA user_version=1;
 )sql";
 
+// O(input bytes), validating the entire decimal key.
 std::uint64_t unsigned_id(const std::string& s) {
     std::uint64_t id{};
     const auto [end, error] = std::from_chars(s.data(), s.data()+s.size(), id);
@@ -53,6 +54,7 @@ std::uint64_t unsigned_id(const std::string& s) {
     return id;
 }
 
+// O(R log(R+1) + payload bytes) map work for R rows read; historical queries also order checkpoint/delta rows.
 State read_state(sqlite3* db, RevisionId past = 0) {
     // Walk back only as far as the nearest checkpoint. Checkpoints share the
     // same immutable version rows, including potentially large receipt text.
@@ -91,6 +93,7 @@ State read_state(sqlite3* db, RevisionId past = 0) {
     return result;
 }
 
+// Full database/index checks plus reconstruction, decode and re-encode of the active book.
 void verify_database(sqlite3* db, LoadLimits limits) {
     Transaction tx{db,false};
     Statement check{db,"PRAGMA integrity_check"};
@@ -106,11 +109,13 @@ void verify_database(sqlite3* db, LoadLimits limits) {
     tx.commit();
 }
 
+// O(1) kind classification.
 bool permanent(RecordKind kind) {
     return kind == RecordKind::account || kind == RecordKind::investment ||
         kind == RecordKind::location || kind == RecordKind::journal;
 }
 
+// O(k + returned text bytes) after selecting k revisions.
 std::vector<BookRevision> revisions(Statement& q) {
     std::vector<BookRevision> result;
     while (q.step()) result.push_back({q.number(0),q.number(1),q.number(2),q.text(3),q.text(4)});
@@ -128,6 +133,7 @@ struct BookDatabase::Impl {
     std::string stamp;
     std::int64_t sequence{};
 
+    // Opening checks fixed schema metadata and materializes the live records (see load_current).
     Impl(const std::filesystem::path& path, LoadLimits l) : conn(connect(path)), db(conn.get()), limits(l) {
         execute(db,"PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL");
         Transaction tx{db,true};
@@ -145,6 +151,7 @@ struct BookDatabase::Impl {
         load_current(read);
     }
 
+    // Read the live set and decode the full book: O(R log(R+1) + payload bytes) expected.
     void load_current(Transaction& tx) {
         Statement cursor{db,"SELECT id,revision,token FROM events ORDER BY id DESC LIMIT 1"};
         if (!cursor.step()) throw std::runtime_error("Missing book cursor");
@@ -160,11 +167,13 @@ struct BookDatabase::Impl {
         head = revision;
         sequence = seq;
     }
+    // O(log E) to seek the latest of E cursor events.
     void check_writer() const {
         if (sequence != scalar(db,"SELECT max(id) FROM events"))
             throw std::runtime_error("Book changed in another session; refresh before editing");
     }
 
+    // O(log E + action bytes) indexed insert.
     std::int64_t event(RevisionId to, const std::string& action) {
         Statement insert{db,"INSERT INTO events(revision,action) VALUES(?,?)"};
         insert.bind(1,to);
@@ -173,6 +182,7 @@ struct BookDatabase::Impl {
         return sqlite3_last_insert_rowid(db);
     }
 
+    // O(log P) indexed write for P branch preferences.
     void prefer(RevisionId parent, RevisionId child) {
         Statement q{db,"INSERT OR REPLACE INTO preferred VALUES(?,?)"};
         q.bind(1,parent);
@@ -182,6 +192,7 @@ struct BookDatabase::Impl {
 
     // Switch the materialized state and append immutable, version-linked
     // reversal/application entries for every financial leg affected.
+    // O((D+1) log(V+E+2)) indexed work for D changes, V versions and E events.
     void apply(RevisionId rev, std::int64_t event_id, bool forward) {
         const auto old = forward ? "older" : "newer";
         const auto next = forward ? "newer" : "older";
@@ -207,6 +218,7 @@ struct BookDatabase::Impl {
         audit(next,1);
     }
 
+    // O(R log(R+1) + compared bytes) diff plus indexed delta writes; checkpoints also store all R live references.
     RevisionId commit_state(Transaction& tx, std::string label, const State& current,
         const State& target, RevisionId restored, std::unique_ptr<Book> next_book) {
         if (label.find_first_not_of(" \t\r\n") == std::string::npos) throw std::invalid_argument("Missing action description");
@@ -273,12 +285,14 @@ struct BookDatabase::Impl {
         return rev;
     }
 
+    // O(log E) seek to the last event's fixed-size token.
     std::string last_token() const {
         Statement q{db,"SELECT token FROM events ORDER BY id DESC LIMIT 1"};
         if (!q.step()) throw std::runtime_error("Missing book token");
         return q.text(0);
     }
 
+    // Indexed revision lookup plus apply's changed-row cost; book reconstruction is deferred.
     bool navigate(bool forward) {
         Transaction tx{db,true};
         check_writer();
@@ -299,9 +313,11 @@ struct BookDatabase::Impl {
     }
 };
 
+// Opening materializes the live book; destruction releases its in-memory storage and connection.
 BookDatabase::BookDatabase(const std::filesystem::path& path, LoadLimits limits)
     : impl_(std::make_unique<Impl>(path,limits)) {}
 BookDatabase::~BookDatabase() = default;
+// O(1) cached; after navigation, pay read_state and validated decode costs once.
 const Book& BookDatabase::book() const {
     if (impl_->cached_head != head()) {
         // Immutable revisions remain readable even if another session has
@@ -318,13 +334,16 @@ const Book& BookDatabase::book() const {
     impl_->book->database_stamp_ = impl_->stamp;
     return *impl_->book;
 }
+// O(1): the handle caches its revision.
 RevisionId BookDatabase::head() const noexcept { return impl_->head; }
 
+// Full live-set materialization, as for opening the database.
 void BookDatabase::refresh() {
     Transaction tx{impl_->db,false};
     impl_->load_current(tx);
 }
 
+// Callback cost + full state read/encode/validation + commit_state's diff and indexed writes.
 RevisionId BookDatabase::edit(std::string description, const std::function<void(Book&)>& action) {
     Transaction tx{impl_->db,true};
     impl_->check_writer();
@@ -337,9 +356,11 @@ RevisionId BookDatabase::edit(std::string description, const std::function<void(
     return impl_->commit_state(tx,std::move(description),current,target,0,std::move(next));
 }
 
+// Undo/redo: O((D+1) log(V+E+2)) indexed work; no eager full-book decode.
 bool BookDatabase::undo() { return impl_->navigate(false); }
 bool BookDatabase::redo() { return impl_->navigate(true); }
 
+// Historical materialization plus a live-set diff and indexed writes for the restored version.
 RevisionId BookDatabase::restore(RevisionId id, std::string description) {
     Transaction tx{impl_->db,true};
     impl_->check_writer();
@@ -349,15 +370,18 @@ RevisionId BookDatabase::restore(RevisionId id, std::string description) {
     return impl_->commit_state(tx,std::move(description),read_state(impl_->db),target,id,std::move(next));
 }
 
+// Read one checkpoint and its later deltas, then validate/decode the selected state.
 Book BookDatabase::at(RevisionId id) const {
     if (id <= 0) throw std::out_of_range("Unknown revision");
     return decode_book(read_state(impl_->db,id).records,impl_->limits);
 }
 
+// O(returned revisions + text bytes) in revision order.
 std::vector<BookRevision> BookDatabase::history() const {
     Statement q{impl_->db,"SELECT id,parent,restored,description,created FROM revisions ORDER BY id"};
     return revisions(q);
 }
+// Indexed receipt-version and change lookups, plus up to O(k log(k+1)) to order k matches.
 std::vector<BookRevision> BookDatabase::receipt_history(Currency currency, NodeId id) const {
     if (!id.value) throw std::invalid_argument("Missing receipt ID");
     Statement q{impl_->db,R"sql(
@@ -371,6 +395,7 @@ std::vector<BookRevision> BookDatabase::receipt_history(Currency currency, NodeI
     return revisions(q);
 }
 
+// O(events + returned text bytes).
 std::vector<BookAction> BookDatabase::actions() const {
     Statement q{impl_->db,"SELECT id,revision,action,created FROM events ORDER BY id"};
     std::vector<BookAction> result;
@@ -379,6 +404,7 @@ std::vector<BookAction> BookDatabase::actions() const {
 }
 
 namespace {
+// Indexed joins plus up to O(k log(k+1) + payload bytes) to order and decode k audit rows.
 std::vector<PostingEvent> postings(sqlite3* db, LoadLimits limits, RevisionId origin, LedgerEntryId entry) {
     std::string sql = R"sql(
         SELECT a.event,e.created,v.origin,v.item,v.payload,a.direction,e.action,e.revision FROM audit a
@@ -399,6 +425,7 @@ std::vector<PostingEvent> postings(sqlite3* db, LoadLimits limits, RevisionId or
 }
 } // namespace
 
+// Both overloads pay postings' query cost for the full audit or the selected posting.
 std::vector<PostingEvent> BookDatabase::posting_history() const {
     return postings(impl_->db,impl_->limits,0,{});
 }
@@ -406,8 +433,10 @@ std::vector<PostingEvent> BookDatabase::posting_history(RevisionId origin, Ledge
     if (origin <= 0 || !entry.value) throw std::invalid_argument("Posting origin and ID required");
     return postings(impl_->db,impl_->limits,origin,entry);
 }
+// Same full-database checks and active-state reconciliation as verify_database.
 void BookDatabase::verify() const { verify_database(impl_->db,impl_->limits); }
 
+// Text parse/replay plus one full database edit.
 RevisionId BookDatabase::import_legacy(const std::filesystem::path& source) {
     if (head() != 1 || impl_->sequence != 1) throw std::logic_error("Import requires a fresh database");
     std::ifstream input{source,std::ios::binary};
@@ -416,6 +445,7 @@ RevisionId BookDatabase::import_legacy(const std::filesystem::path& source) {
     return edit("Import legacy book",[&](Book& b) { b = std::move(loaded); });
 }
 
+// Book copy and full edit; the optimistic token check is constant size.
 void BookDatabase::save_snapshot(const Book& source) {
     if (source.database_stamp_ != impl_->stamp && !(head() == 1 && impl_->sequence == 1))
         throw std::runtime_error("Detached book is stale or belongs to another database");
@@ -423,6 +453,7 @@ void BookDatabase::save_snapshot(const Book& source) {
     source.database_stamp_ = impl_->stamp;
 }
 
+// One live-state read and validated decode, without opening a writer.
 Book BookDatabase::read_snapshot(const std::filesystem::path& path, LoadLimits limits) {
     auto conn = connect(path,SQLITE_OPEN_READONLY);
     sqlite3* db = conn.get();
@@ -437,6 +468,7 @@ Book BookDatabase::read_snapshot(const std::filesystem::path& path, LoadLimits l
     return snapshot;
 }
 
+// O(database pages) to copy plus the cost of verifying the finished backup.
 void BookDatabase::backup(const std::filesystem::path& path) const {
     TemporaryDirectory temporary{path};
     {

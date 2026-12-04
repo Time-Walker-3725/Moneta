@@ -7,6 +7,7 @@
 
 namespace moneta {
 
+// O(1): validate three code bytes and a bounded scale.
 Currency::Currency(std::string_view code, std::uint8_t decimal_places)
     : decimal_places_(decimal_places) {
     if (code.size() != 3 || !std::all_of(code.begin(), code.end(), [](char c) {
@@ -17,6 +18,7 @@ Currency::Currency(std::string_view code, std::uint8_t decimal_places)
     std::copy(code.begin(), code.end(), code_.begin());
 }
 
+// Money construction and checked addition are O(1) fixed-width operations.
 Money::Money(std::int64_t minor_units, Currency currency)
     : minor_units_(minor_units), currency_(std::move(currency)) {}
 

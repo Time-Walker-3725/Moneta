@@ -1,4 +1,4 @@
-#include "moneta/expenses/expense_tree.hpp"
+#include "moneta/accounting/book.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -35,7 +35,7 @@ Expense purchase(std::int64_t amount, Date date = purchase_date) {
         LocationId{3}, "Walmart", "Receipt note"};
 }
 
-// Independent oracle: walk source children and inspect explicit ancestor tags.
+// O(n) in the scoped nodes. Independent oracle: walk source children and inspect explicit ancestor tags.
 // It uses no production query helpers or query indexes.
 std::vector<NodeId> preorder(const ExpenseTree& tree, NodeId root) {
     std::vector<NodeId> result;
@@ -50,6 +50,7 @@ std::vector<NodeId> preorder(const ExpenseTree& tree, NodeId root) {
     return result;
 }
 
+// O(h*t) for ancestor height h and maximum explicit tags t per node.
 bool reference_tag_match(const ExpenseTree& tree, NodeId id, TagId tag) {
     while (id.value != 0) {
         const auto& node = tree.node(id);
@@ -59,6 +60,7 @@ bool reference_tag_match(const ExpenseTree& tree, NodeId id, TagId tag) {
     return false;
 }
 
+// O(1) for simple predicates; O(u*h*t) for u selected tags.
 bool reference_match(const ExpenseTree& tree, NodeId id, const QueryFilter& filter) {
     const auto& node = tree.node(id);
     if (!node.children.empty() ||
@@ -78,6 +80,7 @@ bool reference_match(const ExpenseTree& tree, NodeId id, const QueryFilter& filt
     });
 }
 
+// Expected O(n*(1 + u*h*t + h)) oracle work plus the production queries under test.
 void verify_queries(const ExpenseTree& tree, NodeId root, const QueryFilter& filter,
     const std::string& context) {
     const auto ordered = preorder(tree, root);
@@ -120,6 +123,7 @@ void verify_queries(const ExpenseTree& tree, NodeId root, const QueryFilter& fil
     require(tree.revision() == revision, context + ": filtering mutated authoritative revision");
 }
 
+// Expected O(n + reference/text bytes); serialize independently of the query cache.
 std::string source_state(const ExpenseTree& tree) {
     std::ostringstream out;
     out << tree.revision() << ':' << tree.size();
@@ -139,6 +143,25 @@ std::string source_state(const ExpenseTree& tree) {
         }
     }
     return out.str();
+}
+
+// Fixed-size regression: subscription splitting must not post another cash movement.
+void subscription_receipts() {
+    Book book;
+    const auto bank = book.open_account("Bank", inr);
+    const auto manual = book.subscription(bank, Money{3000, inr}, purchase_date, "Family plan");
+    const auto schedule = book.add_schedule(EntryKind::subscription, bank, Money{500, inr}, "Storage",
+        purchase_date, Frequency::monthly);
+    require(book.run_due(schedule, purchase_date) == 1, "Post one subscription renewal");
+    const auto receipt = book.entry(manual).purchase;
+    const std::vector<ExpenseSplit> parts{{"Music", Money{2000, inr}, {}, {}}, {"Video", Money{1000, inr}, {}, {}}};
+    rejects<std::invalid_argument>([&] { book.split_receipt(manual, book.journal().back().purchase, parts); },
+        "A payment cannot split another receipt");
+    book.split_receipt(manual, receipt, parts);
+    require(book.expenses(inr).expense(receipt).ledger_entry_id == manual &&
+        book.account(bank).balance == Money{-3500, inr} && book.journal().size() == 2 &&
+        book.expenses(inr).total(NodeId{1}) == Money{3500, inr}, "Split neither duplicates nor drops a subscription");
+    verify_queries(book.expenses(inr), NodeId{1}, {}, "Manual and scheduled subscriptions");
 }
 
 void tree_workflow() {
@@ -641,6 +664,7 @@ void varied_mutations_against_reference() {
 
 int main() {
     try {
+        subscription_receipts();
         tree_workflow();
         grouping_and_item_moves();
         rejected_changes_preserve_tree();
@@ -653,7 +677,7 @@ int main() {
         atomic_import_and_copy();
         deep_and_wide_trees();
         varied_mutations_against_reference();
-        std::cout << "Passed all 11 expense-tree test suites\n";
+        std::cout << "Passed all expense-tree test suites\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "Expense-tree test failed: " << error.what() << '\n';

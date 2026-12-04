@@ -19,6 +19,7 @@ struct BookRecord {
 };
 
 using BookRecords = std::map<RecordKey, BookRecord>;
+std::string encode_schedule(const Schedule& schedule);
 BookRecords encode_book(const Book& book);
 Book decode_book(const BookRecords& records, LoadLimits limits);
 LedgerEntry decode_posting(const std::string& text, LoadLimits limits);
