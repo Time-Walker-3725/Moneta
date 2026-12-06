@@ -41,8 +41,12 @@ struct BookAction {
 
 class BookDatabase {
 public:
+    enum class OpenMode { open_or_create, existing, create_new };
     // Opens or creates a file. An existing unrelated database is rejected.
     explicit BookDatabase(const std::filesystem::path& path, LoadLimits limits = {});
+    // For distinct Open and New actions: existing never initializes a file;
+    // create_new publishes a complete empty book without replacing a destination.
+    BookDatabase(OpenMode mode, const std::filesystem::path& path, LoadLimits limits = {});
     ~BookDatabase();
     BookDatabase(const BookDatabase&) = delete;
     BookDatabase& operator=(const BookDatabase&) = delete;

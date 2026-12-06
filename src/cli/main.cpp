@@ -1,16 +1,12 @@
-#include "moneta/storage/book_database.hpp"
+#include "book_actions.hpp"
 
 #include <algorithm>
-#include <charconv>
-#include <ctime>
-#include <iomanip>
 #include <iostream>
 #include <iterator>
-#include <sstream>
 
 namespace {
 using namespace moneta;
-using namespace std::chrono;
+using namespace moneta::ui;
 
 struct EndOfInput {};
 struct Back {};
@@ -30,76 +26,12 @@ std::string ask(std::string_view label, std::string_view fallback = {}) {
     return line;
 }
 
-// O(B). Reject partial input and out-of-range integers rather than truncating.
-template<class T>
-T number(std::string_view text, const char* error) {
-    T value{};
-    const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (status != std::errc{} || end != text.data() + text.size()) throw std::invalid_argument(error);
-    return value;
-}
-
-// O(1): local civil date, with no UTC-midnight shift for the user's book.
-Date today() {
-    const auto now = std::time(nullptr);
-    const auto* local = std::localtime(&now);
-    if (!local) throw std::runtime_error("Cannot read the local calendar date");
-    return year{local->tm_year + 1900}/(local->tm_mon + 1)/local->tm_mday;
-}
-
-// O(1): supported calendar years and minor-unit amounts have bounded width.
-std::string date_text(Date date) {
-    std::ostringstream out;
-    const int y = int(date.year());
-    if (y < 0) out << '-';
-    out << std::setfill('0') << std::setw(4) << (y < 0 ? -y : y)
-        << '-' << std::setw(2) << unsigned(date.month()) << '-' << std::setw(2) << unsigned(date.day());
-    return out.str();
-}
-
-// O(B). Check ranges before narrowing to calendar types.
 Date ask_date(std::string_view label) {
-    const std::string input = ask(label, date_text(today()));
-    const std::string_view s{input};
-    constexpr auto error = "Enter a valid calendar date as YYYY-MM-DD";
-    if (s.size() < 10 || s[s.size()-6] != '-' || s[s.size()-3] != '-') throw std::invalid_argument(error);
-    const int y = number<int>(s.substr(0, s.size()-6), error);
-    if (y < int(year::min()) || y > int(year::max())) throw std::invalid_argument(error);
-    const Date result = year{y}/month{number<unsigned>(s.substr(s.size()-5, 2), error)}
-        /day{number<unsigned>(s.substr(s.size()-2), error)};
-    if (!result.ok()) throw std::invalid_argument(error);
-    return result;
+    return parse_date(ask(label, date_text(today())));
 }
 
-// O(B). Scale decimal digits directly, including negative opening balances;
-// no floating point or rounding. from_chars checks the final signed 64-bit range.
 Money ask_money(std::string_view label, Currency currency, std::string_view fallback = {}) {
-    const std::string input = ask(std::string{label} + " (" + std::string{currency.code()} + ")", fallback);
-    std::string_view digits{input};
-    const bool negative = digits.starts_with('-');
-    if (negative) digits.remove_prefix(1);
-    const auto dot = digits.find('.');
-    const auto whole = digits.substr(0, dot);
-    const auto fraction = dot == digits.npos ? std::string_view{} : digits.substr(dot + 1);
-    const auto scale = currency.decimal_places();
-    if ((whole.empty() && fraction.empty()) || fraction.size() > scale ||
-        whole.find_first_not_of("0123456789") != whole.npos || fraction.find_first_not_of("0123456789") != fraction.npos)
-        throw std::invalid_argument("Enter a decimal amount within the currency's precision");
-    std::string minor = negative ? "-" : "";
-    minor.append(whole).append(fraction).append(scale - fraction.size(), '0');
-    return Money{number<std::int64_t>(minor, "Amount exceeds the supported range"), currency};
-}
-
-// O(1) bounded digits; format INT64_MIN without negating it.
-std::string money_text(Money amount) {
-    auto digits = std::to_string(amount.minor_units());
-    const std::size_t sign = digits.front() == '-' ? 1 : 0;
-    const auto scale = amount.currency().decimal_places();
-    if (scale) {
-        if (digits.size() - sign <= scale) digits.insert(sign, scale + 1 - (digits.size() - sign), '0');
-        digits.insert(digits.size() - scale, 1, '.');
-    }
-    return digits + " " + std::string{amount.currency().code()};
+    return parse_money(ask(std::string{label} + " (" + std::string{currency.code()} + ")", fallback), currency);
 }
 
 // O(1): fixed menus, indexed in the order of the domain enums.
@@ -148,8 +80,6 @@ AccountId ask_account(const Book& book, std::string_view label) {
     return id;
 }
 
-constexpr std::size_t batch_limit = 1000;
-
 // O(1) feedback; an explicit cap keeps a long offline backlog from freezing the UI.
 void posted(std::size_t count) {
     std::cout << "Posted " << count << " scheduled payment(s).\n";
@@ -181,30 +111,15 @@ void payment(BookDatabase& db, bool recurring) {
         terms.annual_basis_points = number<std::uint32_t>(ask("Annual rate in basis points (525 = 5.25%)", "0"), "Invalid rate");
     const auto name = ask("Description");
     const auto date = ask_date(recurring ? "First due date" : "Posting date");
+    const Payment input{kind, source, amount, date, name, terms};
     if (recurring) {
         const auto frequency = choice<Frequency>(ask("Repeat (weekly / monthly / daily / yearly)", "monthly"), frequencies);
-        const auto cutoff = today();
-        ScheduleId id;
-        std::size_t count = 0;
-        db.edit("Schedule " + name, [&](Book& b) {
-            id = b.add_schedule(kind, source, amount, name, date, frequency, {}, terms);
-            count = b.run_due(id, cutoff, batch_limit);
-        });
+        const auto [id, count] = input.schedule(db, frequency, today());
         std::cout << "Created schedule #" << id.value << ". ";
         posted(count);
         return;
     }
-    db.edit("Record " + name, [&](Book& b) {
-        switch (kind) {
-        case EntryKind::income: b.income(source, amount, date, name); break;
-        case EntryKind::expense: b.spend(source, amount, date, name); break;
-        case EntryKind::subscription: b.subscription(source, amount, date, name); break;
-        case EntryKind::transfer: b.transfer(source, terms.destination, amount, *terms.received, date, name); break;
-        case EntryKind::principal: b.principal(source, terms.destination, amount, date, name); break;
-        case EntryKind::invest: b.invest(source, amount, terms.annual_basis_points, date, name); break;
-        default: throw std::logic_error("Unsupported payment");
-        }
-    });
+    input.record(db);
     std::cout << "Recorded " << name << ".\n";
 }
 
@@ -221,20 +136,6 @@ void schedules(const Book& book) {
         std::cout << " | " << frequencies[int(s.frequency)] << " | "
                   << (s.next ? "next " + date_text(*s.next) : "stopped") << '\n';
     }
-}
-
-// O(S) when nothing is due, without copying the book or opening a write
-// transaction. Otherwise pay one durable edit plus the bounded scheduler work.
-void catch_up(BookDatabase& db, Date cutoff, std::optional<ScheduleId> only = {}) {
-    const auto& book = db.book();
-    const auto due = [&](const Schedule& s) { return s.next && *s.next <= cutoff; };
-    const bool pending = only ? due(book.schedule(*only))
-        : std::any_of(book.schedules().begin(), book.schedules().end(), due);
-    std::size_t count = 0;
-    if (pending) db.edit("Post due payments", [&](Book& b) {
-        count = only ? b.run_due(*only, cutoff, batch_limit) : b.run_due(cutoff, batch_limit);
-    });
-    posted(count);
 }
 
 // O(J + output bytes); preserve posting order even for backdated entries.
@@ -306,7 +207,7 @@ constexpr std::string_view menu =
 // O(command bytes) dispatch plus the selected operation. A failed form
 // never submits a partial edit; EOF exits cleanly even in the middle of a form.
 void session(BookDatabase& db) {
-    try { catch_up(db, today()); }
+    try { posted(post_due(db, today())); }
     catch (const std::exception& e) { std::cout << "Due payments not applied: " << e.what() << "\n"; }
     std::cout << menu << "Type :back to leave a form.\n";
     for (;;) {
@@ -321,7 +222,7 @@ void session(BookDatabase& db) {
                 const auto id = ask("Schedule ID or all", "all");
                 std::optional<ScheduleId> only;
                 if (id != "all") only = ScheduleId{number<std::uint64_t>(id, "Invalid schedule ID")};
-                catch_up(db, ask_date("Post through date (inclusive)"), only);
+                posted(post_due(db, ask_date("Post through date (inclusive)"), only));
             } else if (action == "cancel") {
                 schedules(db.book());
                 const ScheduleId id{number<std::uint64_t>(ask("Stop schedule ID"), "Invalid schedule ID")};

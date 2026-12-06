@@ -134,12 +134,14 @@ struct BookDatabase::Impl {
     std::int64_t sequence{};
 
     // Opening checks fixed schema metadata and materializes the live records (see load_current).
-    Impl(const std::filesystem::path& path, LoadLimits l) : conn(connect(path)), db(conn.get()), limits(l) {
+    Impl(const std::filesystem::path& path, LoadLimits l, bool allow_create)
+        : conn(connect(path, SQLITE_OPEN_READWRITE | (allow_create ? SQLITE_OPEN_CREATE : 0))),
+          db(conn.get()), limits(l) {
         execute(db,"PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL");
         Transaction tx{db,true};
         const auto app = scalar(db,"PRAGMA application_id");
         const auto format = scalar(db,"PRAGMA user_version");
-        if (!app && !format && !scalar(db,"SELECT count(*) FROM sqlite_schema")) execute(db,schema);
+        if (allow_create && !app && !format && !scalar(db,"SELECT count(*) FROM sqlite_schema")) execute(db,schema);
         else if (app != 1297043010 || format != 1) throw std::runtime_error("Unsupported SQLite book or schema version");
         {
             Statement mode{db,"PRAGMA journal_mode"};
@@ -315,7 +317,16 @@ struct BookDatabase::Impl {
 
 // Opening materializes the live book; destruction releases its in-memory storage and connection.
 BookDatabase::BookDatabase(const std::filesystem::path& path, LoadLimits limits)
-    : impl_(std::make_unique<Impl>(path,limits)) {}
+    : BookDatabase(OpenMode::open_or_create, path, limits) {}
+BookDatabase::BookDatabase(OpenMode mode, const std::filesystem::path& path, LoadLimits limits) {
+    if (mode == OpenMode::create_new) {
+        TemporaryDirectory temporary{path};
+        { Impl fresh{temporary.file(), limits, true}; }
+        // As with backup(), publish exclusively, after SQLite has closed the file.
+        std::filesystem::create_hard_link(temporary.file(), path);
+    }
+    impl_ = std::make_unique<Impl>(path, limits, mode == OpenMode::open_or_create);
+}
 BookDatabase::~BookDatabase() = default;
 // O(1) cached; after navigation, pay read_state and validated decode costs once.
 const Book& BookDatabase::book() const {

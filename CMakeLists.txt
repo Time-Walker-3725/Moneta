@@ -27,11 +27,22 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(moneta PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_library(moneta_interface STATIC src/interface/book_actions.cpp)
+target_include_directories(moneta_interface PUBLIC src/interface)
+target_link_libraries(moneta_interface PUBLIC moneta)
+
 add_executable(moneta_cli src/cli/main.cpp)
-target_link_libraries(moneta_cli PRIVATE moneta)
+target_link_libraries(moneta_cli PRIVATE moneta_interface)
 set_target_properties(moneta_cli PROPERTIES OUTPUT_NAME moneta)
 
 include(CTest)
+if(APPLE)
+    option(MONETA_BUILD_DESKTOP "Build the native macOS desktop app" ON)
+    if(MONETA_BUILD_DESKTOP)
+        enable_language(OBJCXX)
+        add_subdirectory(src/desktop)
+    endif()
+endif()
 if(BUILD_TESTING)
     add_test(NAME terminal_workflow COMMAND ${CMAKE_COMMAND}
         "-DPROGRAM=$<TARGET_FILE:moneta_cli>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/terminal_workflow.cmake")

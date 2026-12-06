@@ -1,6 +1,6 @@
 # Moneta
 
-Moneta is a local C++20 accounting book with a terminal interface and SQLite storage. Record income, purchases, subscriptions, transfers, debt principal, and fixed-interest investments once or on a schedule. Its expense tree organizes purchases, categories, and nested receipt items while preserving exact integer amounts.
+Moneta is a local C++20 accounting book with a native macOS app, a terminal interface, and SQLite storage. Record income, purchases, subscriptions, transfers, debt principal, and fixed-interest investments once or on a schedule. Its expense tree organizes purchases, categories, and nested receipt items while preserving exact integer amounts.
 
 ```text
 Expenses                         198 INR
@@ -21,6 +21,23 @@ An unsplit purchase carries its amount. Splitting it replaces that amount with i
 - Validated snapshots, versioned stream/file persistence, leaf-based CSV export, and optional bounded undo/redo history.
 
 [Expense tree design](docs/expense-tree.md) explains the model and API. [Operations and complexity](docs/operations.md) records the actual costs and index invalidation rules. All-time total reads are O(1); combined queries and complete filtered views can still require linear work. Performance depends on data, hardware, compiler settings, and whether indexes/caches are warm.
+
+## Use the macOS app
+
+Build the `moneta_desktop` target with Apple Clang using VS Code's **CMake: Build** command. The app is included in the default macOS build and needs no third-party GUI toolkit or server. Double-click **Moneta.app** in the build folder, or launch it from the repository root:
+
+```sh
+open build/Moneta.app
+```
+
+Choose **Open book…** for an existing Moneta SQLite file (including one created by the CLI), or **Create book…** for a new file. In a new book, choose **New account…** and enter its currency and opening balance.
+
+- **Overview** shows the selected account's balance, the next scheduled payment, and recent postings. **Journal** can search descriptions, accounts, transaction types, or dates. Select an expense or subscription and choose **View receipt** to inspect or split it.
+- **Expenses** shows the expandable tree and its total in one currency at a time. Create categories, move purchases, or tag individual receipt items. Filter by account, tag, location (if present), or inclusive dates.
+- **Schedules** creates recurring transactions, posts due payments through a date, or stops future occurrences. Opening a book also catches up due payments, at most 1,000 per batch. **Investments** lists and redeems individual lots.
+- Edits save immediately. **Book → Undo Book Edit** and **Redo Book Edit** navigate the saved history. If another session has changed the book, cancel the form and use **File → Refresh Book** before re-entering the edit.
+
+The CLI and library remain available on other platforms. To build only those targets on macOS, set the CMake option `MONETA_BUILD_DESKTOP` to `OFF`.
 
 ## Use the terminal interface
 
